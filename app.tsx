@@ -14,7 +14,11 @@ function ConfirmCheckout({
 }) {
   const payload =
     interaction.payload && typeof interaction.payload === "object"
-      ? (interaction.payload as { files?: unknown; branches?: unknown })
+      ? (interaction.payload as {
+          files?: unknown;
+          branches?: unknown;
+          fileCount?: unknown;
+        })
       : {};
   const files = Array.isArray(payload.files)
     ? payload.files.filter((item): item is string => typeof item === "string")
@@ -22,12 +26,15 @@ function ConfirmCheckout({
   const branches = Array.isArray(payload.branches)
     ? payload.branches.filter((item): item is string => typeof item === "string")
     : [];
+  const fileCount =
+    typeof payload.fileCount === "number" ? payload.fileCount : files.length;
   return (
     <div className="grid gap-3 py-1">
       <strong>{interaction.title}</strong>
       <p className="m-0">
         Каталог проекта общий. В коммит попадут текущие незакоммиченные файлы
-        {branches.length > 0 ? ` на ветке ${branches.join(", ")}` : ""}.
+        {branches.length > 0 ? ` на ветке ${branches.join(", ")}` : ""}
+        {fileCount > 0 ? ` (${fileCount})` : ""}.
       </p>
       {files.length > 0 ? (
         <ul className="m-0 pl-5">
@@ -35,6 +42,9 @@ function ConfirmCheckout({
             <li key={file}>{file}</li>
           ))}
         </ul>
+      ) : null}
+      {fileCount > files.length ? (
+        <p className="m-0">{`И ещё ${fileCount - files.length} файлов.`}</p>
       ) : null}
       <div className="flex gap-2">
         <Button type="button" onClick={() => void submit({ confirmed: true })}>

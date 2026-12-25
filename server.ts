@@ -12,8 +12,10 @@ import {
   type ArchiveSavePorts,
   type RepoRef,
 } from "./orchestrate.js";
+import { parsePublishHosts } from "./policy.js";
 
-const HOST_TIMEOUT_MS = 180_000;
+const HOST_TIMEOUT_MS = 20 * 60_000;
+const WAIT_IDLE_MS = 60_000;
 
 function threadIdFrom(
   explicit: string | undefined,
@@ -29,6 +31,14 @@ function threadIdFrom(
   return threadId;
 }
 
+function asCliError(error: unknown): never {
+  if (error instanceof PluginCliError) throw error;
+  throw new PluginCliError(error instanceof Error ? error.message : String(error), {
+    code: "archive_save_failed",
+    exitCode: 1,
+  });
+}
+
 function formatPlan(plan: Awaited<ReturnType<typeof inspectArchiveSave>>): string {
   const lines = [
     `thread ${plan.threadId}${plan.title ? ` · ${plan.title}` : ""}`,
@@ -42,14 +52,14 @@ function formatPlan(plan: Awaited<ReturnType<typeof inspectArchiveSave>>): strin
   }
   for (const repo of plan.repos) {
     lines.push(
-      `${repo.label}: ${repo.branch ?? "?"} dirty=${repo.dirty} ahead=${repo.ahead} remotes=${repo.publishRemoteNames.join(",") || "-"}`,
+      `${repo.label}: ${repo.branch ?? "?"} dirty=${repo.dirty} ahead=${repo.ahead} remotes=${repo.publishRemoteNames.join(",") || "-"} files=${repo.changeCount}`,
     );
     if (repo.blockedReason) lines.push(`  blocked: ${repo.blockedReason}`);
-    for (const change of repo.changes.slice(0, 40)) {
-      lines.push(`  ${change.untracked ? "?" : "M"} ${change.path}`);
+    for (const path of repo.commitPaths.slice(0, 40)) {
+      lines.push(`  ${path}`);
     }
-    if (repo.changes.length > 40) {
-      lines.push(`  … ${repo.changes.length - 40} more`);
+    if (repo.commitPaths.length > 40) {
+      lines.push(`  … ${repo.commitPaths.length - 40} more`);
     }
   }
   return lines.join("\n");
@@ -61,7 +71,7 @@ export default async function plugin(bb: BbPluginApi) {
       type: "boolean",
       label: "Страховка после обычной архивации",
       description:
-        "После штатной кнопки Archive сохранить git, пока worktree ещё на диске. При ошибке worktree-тред разархивируется.",
+        "После штатной кнопки Archive сохранить git worktree, пока папка ещё на диске. При ошибке worktree-тред разархивируется, если окружение ещё можно вернуть.",
       default: true,
     },
     protectedBranches: {
@@ -71,16 +81,43 @@ export default async function plugin(bb: BbPluginApi) {
         "Через запятую. На этих ветках и на default branch автокоммит и push запрещены.",
       default: "main,master",
     },
+    publishHosts: {
+      type: "string",
+      label: "Хосты для push",
+      description:
+        "Через запятую. Плагин пушит только на один целевой remote, если его хост есть в этом списке.",
+      default: "github.com,gitlab.com,git-1c.infostart.ru",
+    },
   });
 
   const host = bb.hosts.experimental_client({ contract: hostContract });
+  const selfArchived = new Set<string>();
+
+  async function currentPublishHosts(): Promise<string[]> {
+    const { publishHosts } = await settings.get();
+    return parsePublishHosts(publishHosts);
+  }
 
   const ports: ArchiveSavePorts = {
     async getThread(threadId) {
       return bb.sdk.threads.get({ threadId });
     },
     async getEnvironment(environmentId) {
-      return bb.sdk.environments.get({ environmentId });
+      const environment = await bb.sdk.environments.get({ environmentId });
+      return {
+        id: environment.id,
+        hostId: environment.hostId,
+        path: environment.path,
+        name: environment.name,
+        status: environment.status,
+        isGitRepo: environment.isGitRepo,
+        isWorktree: environment.isWorktree,
+        defaultBranch: environment.defaultBranch,
+        lifecycle: {
+          phase: environment.lifecycle.phase,
+          retireAt: environment.lifecycle.retireAt,
+        },
+      };
     },
     async listRepos(environmentId) {
       const response = await bb.sdk.environments.experimental_repos({
@@ -108,52 +145,75 @@ export default async function plugin(bb: BbPluginApi) {
       await bb.sdk.threads.stop({ threadId });
     },
     async waitIdle(threadId) {
-      await bb.sdk.threads.wait({
-        threadId,
-        status: "idle",
-        timeoutMs: 60_000,
-      });
+      const deadline = Date.now() + WAIT_IDLE_MS;
+      while (Date.now() < deadline) {
+        const thread = await bb.sdk.threads.get({ threadId });
+        if (thread.status === "idle" || thread.status === "error") return;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+      throw new Error(`thread ${threadId} did not become idle`);
     },
     async archiveThread(threadId) {
+      const ids = await ports.listCascadeThreadIds(threadId);
+      for (const id of ids) selfArchived.add(id);
       await bb.sdk.threads.archive({ threadId });
     },
     async unarchiveThread(threadId) {
       await bb.sdk.threads.unarchive({ threadId });
     },
-    async inspect(hostId, repos) {
+    async inspect(hostId, repos, signal) {
       const result = await host.call(
         "inspectRepos",
-        { repos },
-        { hostId, timeoutMs: HOST_TIMEOUT_MS },
+        { repos, publishHosts: await currentPublishHosts() },
+        { hostId, timeoutMs: HOST_TIMEOUT_MS, signal },
       );
       return result.repos;
     },
-    async save(hostId, repos, message, protectedBranches) {
-      const result = await host.call(
-        "saveRepos",
-        { repos, message, protectedBranches },
-        { hostId, timeoutMs: HOST_TIMEOUT_MS },
-      );
-      return result.repos;
+    async save(hostId, repos, message, protectedBranches, signal) {
+      const saved = [];
+      for (const repo of repos) {
+        const result = await host.call(
+          "saveRepos",
+          {
+            repos: [repo],
+            message,
+            protectedBranches,
+            publishHosts: await currentPublishHosts(),
+          },
+          { hostId, timeoutMs: HOST_TIMEOUT_MS, signal },
+        );
+        saved.push(...result.repos);
+      }
+      return saved;
     },
     async confirmCheckout(threadId, plan) {
-      const files = plan.repos
-        .filter((repo) => !repo.isWorktree)
-        .flatMap((repo) => repo.changes.map((change) => change.path))
-        .slice(0, 40);
+      const checkoutRepos = plan.repos.filter((repo) => !repo.isWorktree);
+      const files = checkoutRepos.flatMap((repo) => repo.commitPaths).slice(0, 40);
+      const fileCount = checkoutRepos.reduce(
+        (sum, repo) => sum + repo.commitPaths.length,
+        0,
+      );
       const answer = await bb.ui.requestInput({
         threadId,
         rendererId: "confirm-checkout",
         title: "Сохранить изменения в каталоге проекта?",
         payload: {
           files,
-          branches: plan.repos
-            .filter((repo) => !repo.isWorktree)
-            .map((repo) => repo.branch),
+          fileCount,
+          branches: checkoutRepos.map((repo) => repo.branch),
         },
         timeoutMs: 10 * 60_000,
       });
       return answer.outcome === "submitted";
+    },
+    async notifyThread(threadId, message) {
+      await bb.sdk.threads.updatePluginMetadata({
+        threadId,
+        set: {
+          safetyNetError: message,
+          safetyNetErrorAt: Date.now(),
+        },
+      });
     },
     log(level, message) {
       bb.log[level](message);
@@ -191,19 +251,25 @@ export default async function plugin(bb: BbPluginApi) {
             json: { type: "boolean", description: "Emit machine-readable JSON" },
           },
           async run(input, ctx) {
-            const threadId = threadIdFrom(input.options.thread, ctx.threadId);
-            const { protectedBranches } = await settings.get();
-            const plan = await inspectArchiveSave(
-              ports,
-              threadId,
-              protectedBranches,
-            );
-            return {
-              exitCode: plan.blocked ? 2 : 0,
-              stdout: input.options.json
-                ? JSON.stringify(plan)
-                : formatPlan(plan),
-            };
+            try {
+              const threadId = threadIdFrom(input.options.thread, ctx.threadId);
+              const { protectedBranches } = await settings.get();
+              const plan = await inspectArchiveSave(
+                ports,
+                threadId,
+                protectedBranches,
+                false,
+                ctx.signal,
+              );
+              return {
+                exitCode: plan.blocked ? 2 : 0,
+                stdout: input.options.json
+                  ? JSON.stringify(plan)
+                  : formatPlan(plan),
+              };
+            } catch (error) {
+              asCliError(error);
+            }
           },
         }),
         save: cliCommand({
@@ -220,20 +286,25 @@ export default async function plugin(bb: BbPluginApi) {
             json: { type: "boolean", description: "Emit machine-readable JSON" },
           },
           async run(input, ctx) {
-            const threadId = threadIdFrom(input.options.thread, ctx.threadId);
-            const { protectedBranches } = await settings.get();
-            const result = await runArchiveSave(ports, threadId, {
-              archive: false,
-              confirmCheckout: Boolean(input.options.yes),
-              askCheckoutConfirm: false,
-              protectedBranches,
-            });
-            return {
-              exitCode: 0,
-              stdout: input.options.json
-                ? JSON.stringify(result)
-                : `saved ${result.repos.length} repos`,
-            };
+            try {
+              const threadId = threadIdFrom(input.options.thread, ctx.threadId);
+              const { protectedBranches } = await settings.get();
+              const result = await runArchiveSave(ports, threadId, {
+                archive: false,
+                confirmCheckout: Boolean(input.options.yes),
+                askCheckoutConfirm: false,
+                protectedBranches,
+                signal: ctx.signal,
+              });
+              return {
+                exitCode: 0,
+                stdout: input.options.json
+                  ? JSON.stringify(result)
+                  : `saved ${result.repos.length} repos`,
+              };
+            } catch (error) {
+              asCliError(error);
+            }
           },
         }),
         run: cliCommand({
@@ -250,20 +321,25 @@ export default async function plugin(bb: BbPluginApi) {
             json: { type: "boolean", description: "Emit machine-readable JSON" },
           },
           async run(input, ctx) {
-            const threadId = threadIdFrom(input.options.thread, ctx.threadId);
-            const { protectedBranches } = await settings.get();
-            const result = await runArchiveSave(ports, threadId, {
-              archive: true,
-              confirmCheckout: Boolean(input.options.yes),
-              askCheckoutConfirm: false,
-              protectedBranches,
-            });
-            return {
-              exitCode: 0,
-              stdout: input.options.json
-                ? JSON.stringify(result)
-                : `archived ${result.threadId} after saving ${result.repos.length} repos`,
-            };
+            try {
+              const threadId = threadIdFrom(input.options.thread, ctx.threadId);
+              const { protectedBranches } = await settings.get();
+              const result = await runArchiveSave(ports, threadId, {
+                archive: true,
+                confirmCheckout: Boolean(input.options.yes),
+                askCheckoutConfirm: false,
+                protectedBranches,
+                signal: ctx.signal,
+              });
+              return {
+                exitCode: 0,
+                stdout: input.options.json
+                  ? JSON.stringify(result)
+                  : `archived ${result.threadId} after saving ${result.repos.length} repos`,
+              };
+            } catch (error) {
+              asCliError(error);
+            }
           },
         }),
       },
@@ -271,6 +347,7 @@ export default async function plugin(bb: BbPluginApi) {
   );
 
   bb.events.on("thread.archived", async ({ thread }) => {
+    if (selfArchived.delete(thread.id)) return;
     const { safetyNet, protectedBranches } = await settings.get();
     if (!safetyNet) return;
     await safetyNetAfterArchive(ports, thread.id, protectedBranches);

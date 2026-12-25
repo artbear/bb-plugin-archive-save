@@ -5,6 +5,7 @@ export const repoChangeSchema = z
   .object({
     path: z.string(),
     untracked: z.boolean(),
+    deleted: z.boolean(),
   })
   .strict();
 
@@ -12,6 +13,14 @@ export const remoteInfoSchema = z
   .object({
     name: z.string(),
     url: z.string(),
+  })
+  .strict();
+
+export const gitRepoRefSchema = z
+  .object({
+    path: z.string().min(1),
+    label: z.string().min(1),
+    defaultBranch: z.string().nullable().optional(),
   })
   .strict();
 
@@ -25,6 +34,10 @@ export const inspectedRepoSchema = z
     dirty: z.boolean(),
     ahead: z.number().int().nonnegative(),
     changes: z.array(repoChangeSchema),
+    changeCount: z.number().int().nonnegative(),
+    commitPaths: z.array(z.string()),
+    secretPaths: z.array(z.string()),
+    hostBlockReason: z.string().nullable(),
     remotes: z.array(remoteInfoSchema),
     publishRemoteNames: z.array(z.string()),
   })
@@ -42,14 +55,8 @@ export const hostContract = defineRpcContract({
   inspectRepos: {
     input: z
       .object({
-        repos: z.array(
-          z
-            .object({
-              path: z.string().min(1),
-              label: z.string().min(1),
-            })
-            .strict(),
-        ),
+        repos: z.array(gitRepoRefSchema),
+        publishHosts: z.array(z.string().min(1)),
       })
       .strict(),
     output: z.object({ repos: z.array(inspectedRepoSchema) }).strict(),
@@ -57,16 +64,10 @@ export const hostContract = defineRpcContract({
   saveRepos: {
     input: z
       .object({
-        repos: z.array(
-          z
-            .object({
-              path: z.string().min(1),
-              label: z.string().min(1),
-            })
-            .strict(),
-        ),
+        repos: z.array(gitRepoRefSchema),
         message: z.string().min(1).max(200),
         protectedBranches: z.array(z.string().min(1)),
+        publishHosts: z.array(z.string().min(1)),
       })
       .strict(),
     output: z.object({ repos: z.array(savedRepoSchema) }).strict(),

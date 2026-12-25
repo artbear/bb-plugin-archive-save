@@ -12,20 +12,20 @@ function asHostError(error: unknown): never {
 export default experimental_defineHostEntry({
   contract: hostContract,
   handlers: {
-    inspectRepos: async ({ repos }, context) => {
+    inspectRepos: async ({ repos, publishHosts }, context) => {
       try {
-        return { repos: await inspectRepos(repos, context.signal) };
+        return { repos: await inspectRepos(repos, context.signal, publishHosts) };
       } catch (error) {
         asHostError(error);
       }
     },
-    saveRepos: async ({ repos, message, protectedBranches }, context) => {
+    saveRepos: async ({ repos, message, protectedBranches, publishHosts }, context) => {
       try {
         return {
           repos: await saveRepos(
             repos,
             message,
-            protectedBranches,
+            { protectedBranches, publishHosts },
             context.signal,
           ),
         };

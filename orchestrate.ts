@@ -1,8 +1,8 @@
 import {
   isProtectedBranch,
   parseProtectedBranches,
-  relevantChanges,
-  secretChanges,
+  repoIsEnvironmentWorktree,
+  samePathSet,
 } from "./policy.js";
 import type { InspectedRepo, SavedRepo } from "./git-ops.js";
 
@@ -24,12 +24,14 @@ export type ArchiveEnvironment = {
   status: string;
   isGitRepo: boolean;
   isWorktree: boolean;
-  lifecycle: { phase: string };
+  defaultBranch: string | null;
+  lifecycle: { phase: string; retireAt: number | null };
 };
 
 export type RepoRef = {
   path: string;
   label: string;
+  defaultBranch?: string | null;
 };
 
 export type PlannedRepo = InspectedRepo & {
@@ -67,14 +69,20 @@ export type ArchiveSavePorts = {
   waitIdle(threadId: string): Promise<void>;
   archiveThread(threadId: string): Promise<void>;
   unarchiveThread(threadId: string): Promise<void>;
-  inspect(hostId: string, repos: RepoRef[]): Promise<InspectedRepo[]>;
+  inspect(
+    hostId: string,
+    repos: RepoRef[],
+    signal?: AbortSignal,
+  ): Promise<InspectedRepo[]>;
   save(
     hostId: string,
     repos: RepoRef[],
     message: string,
     protectedBranches: string[],
+    signal?: AbortSignal,
   ): Promise<SavedRepo[]>;
   confirmCheckout(threadId: string, plan: ArchiveSavePlan): Promise<boolean>;
+  notifyThread?(threadId: string, message: string): Promise<void>;
   log(level: "info" | "warn" | "error", message: string): void;
 };
 
@@ -85,6 +93,7 @@ export type ArchiveSaveOptions = {
   protectedBranches: string;
   safetyNet?: boolean;
   worktreesOnly?: boolean;
+  signal?: AbortSignal;
 };
 
 const locks = new Map<string, Promise<unknown>>();
@@ -106,6 +115,16 @@ async function withLock<T>(key: string, work: () => Promise<T>): Promise<T> {
   }
 }
 
+async function withLocks<T>(keys: readonly string[], work: () => Promise<T>): Promise<T> {
+  const unique = [...new Set(keys)].sort();
+  const acquire = async (index: number): Promise<T> => {
+    if (index >= unique.length) return work();
+    return withLock(unique[index]!, () => acquire(index + 1));
+  };
+  if (unique.length === 0) return withLock("archive-save:empty", work);
+  return acquire(0);
+}
+
 function environmentIdsOf(thread: ArchiveThread): string[] {
   const ids = new Set<string>();
   if (thread.environmentId) ids.add(thread.environmentId);
@@ -115,27 +134,22 @@ function environmentIdsOf(thread: ArchiveThread): string[] {
 
 function blockedReason(
   repo: InspectedRepo,
-  isWorktree: boolean,
   protectedBranches: readonly string[],
 ): string | null {
   if (!repo.branch || repo.branch === "HEAD") {
     return `${repo.label}: detached HEAD`;
   }
-  const secrets = secretChanges(relevantChanges(repo.changes));
-  if (secrets.length > 0) {
-    return `${repo.label}: secret files ${secrets.join(", ")}`;
+  if (repo.secretPaths.length > 0) {
+    return `${repo.label}: secret files ${repo.secretPaths.join(", ")}`;
+  }
+  if (repo.hostBlockReason) {
+    return `${repo.label}: ${repo.hostBlockReason}`;
   }
   if (
     (repo.dirty || repo.ahead > 0) &&
     isProtectedBranch(repo.branch, repo.defaultBranch, protectedBranches)
   ) {
     return `${repo.label}: protected branch ${repo.branch}`;
-  }
-  if (repo.ahead > 0 && repo.publishRemoteNames.length === 0) {
-    return `${repo.label}: no GitHub or GitLab remote for local commits`;
-  }
-  if (!isWorktree && repo.dirty) {
-    return null;
   }
   return null;
 }
@@ -174,11 +188,26 @@ async function reposForEnvironment(
     );
   }
   const listed = await ports.listRepos(environment.id);
-  if (listed.length > 0) return listed;
-  if (environment.isGitRepo) {
-    return [{ path: environment.path, label: environment.name ?? environment.path }];
-  }
-  return [];
+  const refs =
+    listed.length > 0
+      ? listed
+      : environment.isGitRepo
+        ? [{ path: environment.path, label: environment.name ?? environment.path }]
+        : [];
+  return refs.map((repo) => ({
+    ...repo,
+    defaultBranch: repo.defaultBranch ?? environment.defaultBranch,
+  }));
+}
+
+function lockKeysFor(plan: ArchiveSavePlan): string[] {
+  return plan.repos.map((repo) => `${repo.hostId}\0${repo.path}`);
+}
+
+function checkoutCommitPaths(plan: ArchiveSavePlan): string[] {
+  return plan.repos
+    .filter((repo) => !repo.isWorktree)
+    .flatMap((repo) => repo.commitPaths.map((path) => `${repo.path}\0${path}`));
 }
 
 export async function inspectArchiveSave(
@@ -186,6 +215,7 @@ export async function inspectArchiveSave(
   threadId: string,
   protectedBranchesValue: string,
   worktreesOnly = false,
+  signal?: AbortSignal,
 ): Promise<ArchiveSavePlan> {
   const protectedBranches = parseProtectedBranches(protectedBranchesValue);
   const scope = await collectScope(ports, threadId);
@@ -195,14 +225,16 @@ export async function inspectArchiveSave(
     if (worktreesOnly && !environment.isWorktree) continue;
     const refs = await reposForEnvironment(ports, environment);
     if (refs.length === 0) continue;
-    const inspected = await ports.inspect(environment.hostId, refs);
+    const inspected = await ports.inspect(environment.hostId, refs, signal);
     for (const repo of inspected) {
+      const isWorktree = repoIsEnvironmentWorktree(environment, repo.path);
+      if (worktreesOnly && !isWorktree) continue;
       repos.push({
         ...repo,
         environmentId: environment.id,
         hostId: environment.hostId,
-        isWorktree: environment.isWorktree,
-        blockedReason: blockedReason(repo, environment.isWorktree, protectedBranches),
+        isWorktree,
+        blockedReason: blockedReason(repo, protectedBranches),
       });
     }
   }
@@ -230,17 +262,65 @@ async function stopLiveThreads(
   }
 }
 
+async function confirmCheckoutIfNeeded(
+  ports: ArchiveSavePorts,
+  threadId: string,
+  plan: ArchiveSavePlan,
+  options: ArchiveSaveOptions,
+): Promise<string[] | null> {
+  if (!plan.needsCheckoutConfirm || options.confirmCheckout) {
+    return plan.needsCheckoutConfirm ? checkoutCommitPaths(plan) : null;
+  }
+  if (!options.askCheckoutConfirm) {
+    throw new Error(
+      "project checkout has uncommitted files; repeat with confirmation",
+    );
+  }
+  const confirmed = await ports.confirmCheckout(threadId, plan);
+  if (!confirmed) {
+    throw new Error("checkout save cancelled");
+  }
+  return checkoutCommitPaths(plan);
+}
+
 export async function runArchiveSave(
   ports: ArchiveSavePorts,
   threadId: string,
   options: ArchiveSaveOptions,
 ): Promise<ArchiveSaveOutcome> {
-  return withLock("archive-save", async () => {
-    const plan = await inspectArchiveSave(
+  if (!options.safetyNet) {
+    const scope = await collectScope(ports, threadId);
+    await stopLiveThreads(ports, scope.threads);
+  }
+
+  let plan = await inspectArchiveSave(
+    ports,
+    threadId,
+    options.protectedBranches,
+    Boolean(options.worktreesOnly),
+    options.signal,
+  );
+  if (plan.blocked) {
+    const reasons = plan.repos
+      .map((repo) => repo.blockedReason)
+      .filter((reason): reason is string => Boolean(reason));
+    throw new Error(reasons.join("; "));
+  }
+
+  const confirmedPaths = await confirmCheckoutIfNeeded(
+    ports,
+    threadId,
+    plan,
+    options,
+  );
+
+  return withLocks(lockKeysFor(plan), async () => {
+    plan = await inspectArchiveSave(
       ports,
       threadId,
       options.protectedBranches,
       Boolean(options.worktreesOnly),
+      options.signal,
     );
     if (plan.blocked) {
       const reasons = plan.repos
@@ -248,23 +328,19 @@ export async function runArchiveSave(
         .filter((reason): reason is string => Boolean(reason));
       throw new Error(reasons.join("; "));
     }
-    if (plan.needsCheckoutConfirm && !options.confirmCheckout) {
+    if (confirmedPaths && !samePathSet(confirmedPaths, checkoutCommitPaths(plan))) {
       if (!options.askCheckoutConfirm) {
-        throw new Error(
-          "project checkout has uncommitted files; repeat with confirmation",
-        );
+        throw new Error("checkout files changed after confirmation");
       }
       const confirmed = await ports.confirmCheckout(threadId, plan);
-      if (!confirmed) {
-        throw new Error("checkout save cancelled");
-      }
+      if (!confirmed) throw new Error("checkout save cancelled");
+    } else if (plan.needsCheckoutConfirm && !options.confirmCheckout && !confirmedPaths) {
+      throw new Error(
+        "project checkout has uncommitted files; repeat with confirmation",
+      );
     }
 
     const scope = await collectScope(ports, threadId);
-    if (!options.safetyNet) {
-      await stopLiveThreads(ports, scope.threads);
-    }
-
     const protectedBranches = parseProtectedBranches(options.protectedBranches);
     const root =
       scope.threads.find((thread) => thread.id === threadId) ?? scope.threads[0];
@@ -272,21 +348,25 @@ export async function runArchiveSave(
     const message = commitMessage(root);
     const saved: ArchiveSaveOutcome["repos"] = [];
 
-    for (const environment of scope.environments) {
-      if (options.worktreesOnly && !environment.isWorktree) continue;
-      const refs = await reposForEnvironment(ports, environment);
-      if (refs.length === 0) continue;
-      const repos = await ports.save(
-        environment.hostId,
-        refs,
+    for (const repo of plan.repos) {
+      const savedRepos = await ports.save(
+        repo.hostId,
+        [
+          {
+            path: repo.path,
+            label: repo.label,
+            defaultBranch: repo.defaultBranch,
+          },
+        ],
         message,
         protectedBranches,
+        options.signal,
       );
-      for (const repo of repos) {
+      for (const savedRepo of savedRepos) {
         saved.push({
-          ...repo,
-          environmentId: environment.id,
-          hostId: environment.hostId,
+          ...savedRepo,
+          environmentId: repo.environmentId,
+          hostId: repo.hostId,
         });
       }
     }
@@ -298,6 +378,14 @@ export async function runArchiveSave(
     }
     return { threadId, archived, repos: saved };
   });
+}
+
+function worktreeCanBeRestored(environment: ArchiveEnvironment): boolean {
+  if (!environment.isWorktree || environment.status !== "ready") return false;
+  return (
+    environment.lifecycle.phase === "active" ||
+    environment.lifecycle.phase === "retiring"
+  );
 }
 
 export async function safetyNetAfterArchive(
@@ -320,17 +408,18 @@ export async function safetyNetAfterArchive(
     ports.log("error", `safety net failed for ${threadId}: ${message}`);
     try {
       const scope = await collectScope(ports, threadId);
-      const worktreeAlive = scope.environments.some(
-        (environment) =>
-          environment.isWorktree &&
-          environment.status === "ready" &&
-          environment.lifecycle.phase !== "destroyed",
-      );
+      const worktreeAlive = scope.environments.some(worktreeCanBeRestored);
       if (worktreeAlive) {
         await ports.unarchiveThread(threadId);
         ports.log(
           "warn",
           `unarchived ${threadId} so the worktree is not removed after a failed save`,
+        );
+      }
+      if (ports.notifyThread) {
+        await ports.notifyThread(
+          threadId,
+          `Archive Save не сохранил git после архивации: ${message}`,
         );
       }
     } catch (unarchiveError) {
